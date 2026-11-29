@@ -1,6 +1,7 @@
 [package]
 name = "grain-video-audio-editor"
 version = "0.1.0"
+build = "build.rs"
 edition = "2021"
 authors = ["Grain"]
 description = "Grain audio · video lab — Rust/egui port of index.html (audio FX rack + video editor with per-pixel grade, curves, wheels, keyframes, multi-lane timeline)"
@@ -47,6 +48,10 @@ gstreamer-video = { version = "0.23", optional = true }
 video-rs        = { version = "0.6",  optional = true }
 
 [features]
+# Real Goose + Rust DSP kernels. Requires the `goose` compiler
+# (https://github.com/aardappel/goose); set GOOSE_BIN or put `goose` on PATH.
+# Without this feature Grain uses identical pure-Rust fallbacks. No fake Goose.
+goose = []
 # CPAL is on by default so audio playback works out of the box. Use
 # `--no-default-features` on systems without an audio device/dev package.
 default = ["cpal"]

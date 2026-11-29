@@ -551,12 +551,10 @@ pub fn process_stereo(
 
     let gain = if st.track_muted { 0.0 } else { st.track_gain };
     if (gain - 1.0).abs() > 0.001 {
-        for s in &mut out_l {
-            *s *= gain;
-        }
-        for s in &mut out_r {
-            *s *= gain;
-        }
+        // Goose + Rust: real Goose `grain_apply_gain` kernel when the `goose`
+        // feature is enabled; identical pure-Rust fallback otherwise.
+        crate::goose::apply_gain(&mut out_l, gain);
+        crate::goose::apply_gain(&mut out_r, gain);
     }
 
     let len = out_l.len().min(out_r.len());

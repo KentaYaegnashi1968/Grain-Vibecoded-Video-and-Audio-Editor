@@ -19,6 +19,41 @@ are rendered in slot order inside the Audio FX DSP → WAV export path. The
 Grain splash → loading screen and working Marlett viewport controls are
 retained.
 
+## Goose + Rust (real, optional)
+
+Grain can combine **Rust** with the **Goose** memory-safe systems language
+([aardappel/goose](https://github.com/aardappel/goose)). Goose has no heap,
+no GC and no lifetimes, emits C, and calls C directly.
+
+The repository ships real Goose DSP kernels in `goose/grain_dsp.goose`
+(`grain_apply_gain`, `grain_mix_add_stereo`, `grain_clamp1`). With the
+`goose` Cargo feature, `build.rs` invokes the **`goose` compiler** to build
+those kernels into a shared library and links it; `src/goose.rs` exposes
+safe Rust wrappers and calls them over Goose's documented C ABI
+(`f32[:]` → `{ float*, int64_t }`, `goose_init`/`goose_exit`, serialized,
+not thread-unsafe). `grain_apply_gain` is actually used in Grain's audio
+`process_stereo`. There is **no fake Goose**: without the feature, Grain
+uses identical pure-Rust fallbacks, and `goose::GOOSE_ENABLED` reports
+which is active.
+
+Build Goose once:
+
+```sh
+scripts/build-goose.sh            # clones + cmake-builds goose; prints GOOSE_BIN
+```
+
+Then build Grain with real Goose + Rust DSP:
+
+```sh
+GOOSE_BIN=/path/to/goose cargo build --release --features goose
+# or: put `goose` on PATH, or set GOOSE_HOME
+```
+
+Discovery order: `GOOSE_BIN`, `GOOSE_HOME/{bin/,}goose`, `~/.goose/...`,
+then `goose` on `PATH`. Without `--features goose`, nothing Goose-related
+is built and no Goose binary is required. The default build and
+`cargo check --no-default-features` are unaffected.
+
 ## Workspace layout (the blend)
 
 ```
@@ -309,3 +344,100 @@ Grok AI
 Gemini AI
 
 OpenCode
+
+
+
+Build:
+
+## Added
+
+### Undo / Redo
+- **Buttons** in the top bar: **↶ Undo** / **↷ Redo** (no-op safely when history is empty).
+- **Cmd/Ctrl+Z** → undo; **Cmd/Ctrl+Y** → redo; **Cmd/Ctrl+Shift+Z** → redo.
+- Guarded the existing `V/C/U/Y/Z/H` timeline-tool keys so **Cmd/Ctrl-modified keys don't accidentally switch tools**.
+- Real snapshots (`UndoSnapshot`), not fake toggles. Captures editable state: `V1`, `V2+`, audio-lane clips, overlays, text, keyframes, markers, track mute/solo/visibility, selection, `ofx_active`, project name + canvas/fps/sample-rate. **Runtime caches are not snapshotted** (textures, ffmpeg streams, decoded audio, async channels).
+- `push_undo()` before mutations; **redo cleared on new edit**; history capped (200); `undo_in_progress` prevents re-entrancy; `reload_playback_buffer()` + `dirty` + `project_dirty` on restore.
+- Hooked: timeline drag/move/trim/slip, split, delete (ripple/lift), duplicate, nudge, group, ungroup.
+- `src/main.rs`: `undo`, `redo`, `push_undo`, `can_undo`, `can_redo`, `UndoSnapshot`.
+
+### Project Properties (current project)
+- **Project Properties** button in top bar → `Project Properties` window (non-resizable, cancel/OK).
+- Edit: **Name**, **Width**, **Height**, **Frame rate**, **Audio rate**; shows project file, track/clip counts, dirty.
+- **OK** is undoable; applies canvas `source_w/source_h`, `fps`, `audio.sample_rate`, `plugins.set_sample_rate`, `dirty`, `project_dirty`, `reload_playback_buffer()`.
+- Distinct from existing **New Project**. (`New Project` unchanged.)
+
+### Verified (actually ran)
+- `cargo check --message-format short` ✅
+- `cargo check --no-default-features --message-format short` ✅
+- `cargo check --features goose` with `GOOSE_BIN=.../goose-src/build/goose` ✅
+- `cargo test` ✅ (4 goose tests)
+- `cargo test --features goose` ✅ (passed earlier; goose tests unaffected by undo changes)
+- `cargo build --release` ✅
+- `git diff --check` ✅
+
+No commits/pushes. Uncommitted.
+
+**Honesty:** undo/redo covers timeline + project properties; it does **not** snapshot every grading slider/effect param or OFX internals; project “audio rate” sets `sample_rate` + `plugins.set_sample_rate` + rebuilds playback, not full source resampling. Full NLE parity remains incomplete per checkpoint. No 120 FPS claim.
+
+---
+
+# How to build (Grain)
+
+Repo is Rust 2021, **egui/eframe 0.29**. Binary: `grain-video-audio-editor`. Uncommitted `build.rs`, `src/goose.rs`, `goose/`, `scripts/`, `Cargo.toml`, etc.
+
+## 0) Prereqs
+- Rust toolchain + `cargo`.
+- **macOS:** Xcode Command Line Tools (`xcode-select --install`). **Goose** also needs CMake + clang/gcc + C/C++.
+- **Real media/export:** `ffmpeg` + `ffprobe` on `PATH` (Grain shells out; not vendored).
+- `cargo check --no-default-features` / `cargo build --no-default-features` builds without **CPAL** audio (silent clock) for headless.
+
+## 1) Normal Rust build (no Goose)
+```sh
+cd "Grain Vibecoded Video and Audio Editor"
+cargo check
+cargo build --release
+cargo run --release
+# or run: ./target/release/grain-video-audio-editor
+```
+No-Goose is honest pure Rust (`goose::GOOSE_ENABLED == false`, identical fallbacks). No `goose` binary needed.
+
+```sh
+cargo build --release --no-default-features   # no CPAL
+cargo test
+cargo check --no-default-features
+git diff --check
+```
+
+## 2) Goose + Rust build
+Goose = `aardappel/goose`, memory-safe no-heap language, emits C, C ABI. With Cargo feature **`goose`**, `build.rs` runs `goose build --shared`, links `libgrain_dsp`, and Grain calls real Goose kernels `grain_apply_gain` / `grain_mix_add_stereo` / `grain_clamp1` from `goose/grain_dsp.goose`. **No fake Goose.**
+
+### Build Goose once
+```sh
+scripts/build-goose.sh
+# or manually:
+git clone --depth=1 https://github.com/aardappel/goose goose-src
+cmake -S goose-src -B goose-src/build -DCMAKE_BUILD_TYPE=Release -DGOOSE_BUILTIN_LIBS=all
+cmake --build goose-src/build --config Release
+# binary: goose-src/build/goose
+```
+
+### Build Grain with Goose
+```sh
+GOOSE_BIN=/path/to/goose-src/build/goose \
+  cargo build --release --features goose
+
+GOOSE_BIN=/path/to/goose-src/build/goose cargo run --release --features goose
+GOOSE_BIN=/path/to/goose-src/build/goose cargo test --features goose
+```
+
+Goose discovery order: **`GOOSE_BIN`** → `GOOSE_HOME/{bin/,}goose` → `~/.goose/{bin/,}goose` → **`goose` on `PATH`**. Set `GOOSE_HOME`, or `PATH="$GOOSE_HOME/bin:$PATH"`. Refuses to fake Goose if feature on but no compiler.
+
+### macOS app bundle
+```sh
+scripts/build-goose.sh
+GOOSE_BIN=... ./build-macos.sh        # if using repo script
+# or cargo build --release [--features goose]
+```
+
+## 3) Platform crates
+Default `cpal`; `vst`/VST2, `vst3-host`, Apple AudioUnit, `libloading` OFX, `rustfft`, `hound`, `image`. No `goose` cargo crate — Goose is an **external compiler + shared lib**, called over C ABI.

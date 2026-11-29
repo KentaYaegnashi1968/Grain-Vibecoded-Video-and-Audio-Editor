@@ -28,6 +28,8 @@ mod audio_plugins;
 #[allow(dead_code)]
 mod bananav_suite;
 mod elastique_cli;
+
+mod goose;
 #[allow(dead_code)]
 mod media_engine;
 #[allow(dead_code)]
@@ -748,6 +750,100 @@ impl Default for NewProjectDraft {
     }
 }
 
+/// Reversible snapshot of editable project + timeline state. Runtime caches
+/// (textures, ffmpeg streams, audio samples, async channels) are NOT snapshotted.
+#[derive(Clone, Default)]
+struct UndoSnapshot {
+    seq: Vec<VideoClip>,
+    extra_tracks: Vec<Vec<VideoClip>>,
+    extra_track_mute: Vec<bool>,
+    extra_track_solo: Vec<bool>,
+    track_visible: Vec<bool>,
+    extra_audio_mute: Vec<bool>,
+    extra_audio_solo: Vec<bool>,
+    markers: Vec<f32>,
+    sel: Vec<usize>,
+    extra_sel: Option<u64>,
+    overlays: Vec<OverlayClip>,
+    music: Vec<MusicClip>,
+    texts: Vec<TextOverlay>,
+    keyframes: Vec<Keyframe>,
+    ofx_active: Option<OfxFx>,
+    project_name: String,
+    source_w: u32,
+    source_h: u32,
+    fps: f32,
+    sample_rate: u32,
+}
+
+impl UndoSnapshot {
+    fn capture(app: &GrainApp) -> Self {
+        let v = &app.video;
+        UndoSnapshot {
+            seq: v.seq.clone(),
+            extra_tracks: v.extra_tracks.clone(),
+            extra_track_mute: v.extra_track_mute.clone(),
+            extra_track_solo: v.extra_track_solo.clone(),
+            track_visible: v.track_visible.clone(),
+            extra_audio_mute: v.extra_audio_mute.clone(),
+            extra_audio_solo: v.extra_audio_solo.clone(),
+            markers: v.markers.clone(),
+            sel: v.sel.clone(),
+            extra_sel: v.extra_sel,
+            overlays: v.overlays.clone(),
+            music: v.music.clone(),
+            texts: v.texts.clone(),
+            keyframes: v.keyframes.clone(),
+            ofx_active: v.ofx_active.clone(),
+            project_name: app.project_name.clone(),
+            source_w: v.source_w,
+            source_h: v.source_h,
+            fps: v.fps,
+            sample_rate: app.audio.sample_rate,
+        }
+    }
+
+    fn restore(self, app: &mut GrainApp) {
+        let v = &mut app.video;
+        v.seq = self.seq;
+        v.extra_tracks = self.extra_tracks;
+        v.extra_track_mute = self.extra_track_mute;
+        v.extra_track_solo = self.extra_track_solo;
+        v.track_visible = self.track_visible;
+        v.extra_audio_mute = self.extra_audio_mute;
+        v.extra_audio_solo = self.extra_audio_solo;
+        v.markers = self.markers;
+        v.sel = self.sel;
+        v.extra_sel = self.extra_sel;
+        v.overlays = self.overlays;
+        v.music = self.music;
+        v.texts = self.texts;
+        v.keyframes = self.keyframes;
+        v.ofx_active = self.ofx_active;
+        app.project_name = self.project_name;
+        v.source_w = self.source_w;
+        v.source_h = self.source_h;
+        v.fps = self.fps;
+        app.audio.sample_rate = self.sample_rate;
+        app.plugins.set_sample_rate(self.sample_rate);
+        v.video_stream = None;
+        v.overlay_stream = None;
+        v.dirty = true;
+        app.project_dirty = true;
+        app.reload_playback_buffer();
+    }
+}
+
+/// Vegas-style project properties for the *current* project (not New Project).
+#[derive(Clone, Default)]
+struct ProjectPropsDraft {
+    name: String,
+    width: u32,
+    height: u32,
+    fps: f32,
+    sample_rate: u32,
+}
+
 struct GrainApp {
     phase: AppPhase,
     phase_t: f32,
@@ -808,6 +904,13 @@ struct GrainApp {
     video_fx_cancel_requested: bool,
     video_fx_status: String,
     video_fx_rx: Option<std::sync::mpsc::Receiver<Vec<ofx_host::OfxPluginInfo>>>,
+    /// Undo/redo history of editable project + timeline state.
+    undo_stack: Vec<UndoSnapshot>,
+    redo_stack: Vec<UndoSnapshot>,
+    undo_in_progress: bool,
+    /// Current-project properties popup.
+    project_properties_open: bool,
+    project_props_draft: ProjectPropsDraft,
 }
 
 impl Default for VideoState {
@@ -930,6 +1033,8 @@ impl Default for GrainApp {
             pending_close_window: false, go_to_time_open: false, go_to_time_input: String::new(),
             video_fx_loading: false, video_fx_paused: false, video_fx_cancel_requested: false,
             video_fx_status: String::new(), video_fx_rx: None,
+            undo_stack: Vec::new(), redo_stack: Vec::new(), undo_in_progress: false,
+            project_properties_open: false, project_props_draft: ProjectPropsDraft::default(),
         };
         app.load_demo_project();
         app
@@ -1168,9 +1273,12 @@ impl GrainApp {
         if self.video.music.is_empty() { return; }
 
         let sr = self.audio.sample_rate.max(1);
+        // Timeline audio must follow the video timeline, not the raw imported A1
+        // buffer. Including `audio.duration` here allocated tens/hundreds of MB
+        // per rebuild and caused memory lag.
         let total = self.video.total()
             .max(self.video.music.iter().map(|m| m.start + m.dur).fold(0.0_f32, f32::max))
-            .max(self.audio.duration);
+            .max(1.0);
         let frames = (total * sr as f32).ceil() as usize;
         let mut left = vec![0.0_f32; frames];
         let mut right = vec![0.0_f32; frames];
@@ -1417,6 +1525,43 @@ impl GrainApp {
         let _ = ctx;
     }
 
+    // ---------------- Undo / Redo ----------------
+    const UNDO_LIMIT: usize = 200;
+
+    /// Snapshot current editable state before a mutation. No-op while
+    /// restoring. Clears redo. Caps history.
+    fn push_undo(&mut self) {
+        if self.undo_in_progress { return; }
+        self.undo_stack.push(UndoSnapshot::capture(self));
+        if self.undo_stack.len() > Self::UNDO_LIMIT { self.undo_stack.remove(0); }
+        self.redo_stack.clear();
+    }
+
+    pub fn undo(&mut self) {
+        if let Some(snap) = self.undo_stack.pop() {
+            let current = UndoSnapshot::capture(self);
+            self.redo_stack.push(current);
+            self.undo_in_progress = true;
+            snap.restore(self);
+            self.undo_in_progress = false;
+            self.video.status = "Undo".into();
+        }
+    }
+
+    pub fn redo(&mut self) {
+        if let Some(snap) = self.redo_stack.pop() {
+            let current = UndoSnapshot::capture(self);
+            self.undo_stack.push(current);
+            self.undo_in_progress = true;
+            snap.restore(self);
+            self.undo_in_progress = false;
+            self.video.status = "Redo".into();
+        }
+    }
+
+    fn can_undo(&self) -> bool { !self.undo_stack.is_empty() }
+    fn can_redo(&self) -> bool { !self.redo_stack.is_empty() }
+
     fn render_project_popups(&mut self, ctx: &egui::Context) {
         if self.close_project_open {
             let mut open = true;
@@ -1454,6 +1599,49 @@ impl GrainApp {
             });
             if !open { self.new_project_open = false; }
         }
+
+        self.render_project_properties(ctx);
+    }
+
+    /// Vegas-style "Project Properties" for the current project.
+    fn render_project_properties(&mut self, ctx: &egui::Context) {
+        if !self.project_properties_open { return; }
+        let mut open = true;
+        egui::Window::new("Project Properties").collapsible(false).resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).default_width(360.0).min_width(360.0).max_width(360.0)
+            .open(&mut open).show(ctx, |ui| {
+                ui.label(RichText::new("Project properties").color(ACCENT).size(11.0));
+                let d = &mut self.project_props_draft;
+                ui.horizontal(|ui| { ui.label("Name"); ui.text_edit_singleline(&mut d.name); });
+                ui.horizontal(|ui| { ui.label("Width"); ui.add(egui::DragValue::new(&mut d.width).speed(1).clamp_range(16..=7680)); });
+                ui.horizontal(|ui| { ui.label("Height"); ui.add(egui::DragValue::new(&mut d.height).speed(1).clamp_range(16..=4320)); });
+                ui.horizontal(|ui| { ui.label("Frame rate"); ui.add(egui::DragValue::new(&mut d.fps).speed(0.01).clamp_range(1.0..=240.0)); });
+                ui.horizontal(|ui| { ui.label("Audio rate"); ui.add(egui::DragValue::new(&mut d.sample_rate).speed(1).clamp_range(8000..=192000)); });
+                ui.label(RichText::new(format!("Project file: {}", self.project_path.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "(unsaved)".into()))).color(SUB).size(9.5));
+                ui.label(RichText::new(format!("{} tracks · {} clip(s) · dirty: {}", 1 + self.video.extra_tracks.len(), self.video.seq.len() + self.video.extra_tracks.iter().map(|t| t.len()).sum::<usize>(), self.project_dirty)).color(SUB).size(9.5));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("OK").clicked() {
+                        let name = self.project_props_draft.name.clone();
+                        let width = self.project_props_draft.width.max(16) & !1;
+                        let height = self.project_props_draft.height.max(16) & !1;
+                        let fps = self.project_props_draft.fps.clamp(1.0, 240.0);
+                        let sample_rate = self.project_props_draft.sample_rate.max(8000);
+                        self.push_undo();
+                        self.project_name = name;
+                        self.video.source_w = width; self.video.source_h = height;
+                        self.video.fps = fps;
+                        self.audio.sample_rate = sample_rate;
+                        self.plugins.set_sample_rate(sample_rate);
+                        self.video.dirty = true;
+                        self.project_dirty = true;
+                        self.reload_playback_buffer();
+                        self.project_properties_open = false;
+                    }
+                    if ui.button("Cancel").clicked() { self.project_properties_open = false; }
+                });
+            });
+        if !open { self.project_properties_open = false; }
     }
 
     fn render_go_to_time_popup(&mut self, ctx: &egui::Context) {
@@ -1504,7 +1692,24 @@ impl GrainApp {
                 if ui.put(cr, egui::Button::new(RichText::new("Close Project").size(9.5))).clicked() {
                     self.pending_close_window = false; self.close_project_open = true;
                 }
-                p.text(pos2(rect.left() + 272.0, cy), egui::Align2::LEFT_CENTER, &self.project_name, FontId::proportional(9.5), SUB);
+                // Project properties for the current project.
+                let pp = Rect::from_min_size(pos2(rect.left() + 276.0, cy - 10.0), vec2(112.0, 20.0));
+                if ui.put(pp, egui::Button::new(RichText::new("Project Properties").size(9.5))).clicked() {
+                    self.project_props_draft = ProjectPropsDraft {
+                        name: self.project_name.clone(),
+                        width: self.video.source_w.max(16),
+                        height: self.video.source_h.max(16),
+                        fps: self.video.fps,
+                        sample_rate: self.audio.sample_rate,
+                    };
+                    self.project_properties_open = true;
+                }
+                // Undo / Redo buttons (Cmd/Ctrl+Z, Cmd/Ctrl+Y).
+                let undo_rect = Rect::from_min_size(pos2(rect.left() + 396.0, cy - 10.0), vec2(26.0, 20.0));
+                if ui.put(undo_rect, egui::Button::new(RichText::new("↶").size(11.0))).clicked() && self.can_undo() { self.undo(); }
+                let redo_rect = Rect::from_min_size(pos2(rect.left() + 424.0, cy - 10.0), vec2(26.0, 20.0));
+                if ui.put(redo_rect, egui::Button::new(RichText::new("↷").size(11.0))).clicked() && self.can_redo() { self.redo(); }
+                p.text(pos2(rect.left() + 460.0, cy), egui::Align2::LEFT_CENTER, &self.project_name, FontId::proportional(9.5), SUB);
                 // transport cluster
                 let mut x = rect.left() + 392.0;
                 let total = self.video.total();
@@ -1648,11 +1853,23 @@ impl eframe::App for GrainApp {
             }
 
             // Premiere-style single-key tools + edit shortcuts.
+            // Cmd/Ctrl-modified keys are reserved (e.g. Cmd+Z undo, Cmd+Y redo,
+            // Cmd+V paste-style, Cmd+A select-all) and must not switch tools.
             let mut new_tool = None;
             for key in [egui::Key::V, egui::Key::C, egui::Key::U, egui::Key::Y, egui::Key::Z, egui::Key::H] {
-                if ctx.input(|i| i.key_pressed(key)) { new_tool = TimelineTool::from_key(key); }
+                if ctx.input(|i| i.key_pressed(key) && !i.modifiers.command) { new_tool = TimelineTool::from_key(key); }
             }
             if let Some(t) = new_tool { self.timeline_ui.tool = t; }
+
+            // Undo / Redo: Cmd/Ctrl+Z undo; Cmd/Ctrl+Y redo; Cmd/Ctrl+Shift+Z redo.
+            let (undo_key, redo_key) = ctx.input(|i| {
+                let cmd = i.modifiers.command;
+                let z = i.key_pressed(egui::Key::Z);
+                let y = i.key_pressed(egui::Key::Y);
+                (cmd && z && !i.modifiers.shift, cmd && (y || (z && i.modifiers.shift)))
+            });
+            if undo_key { self.undo(); }
+            if redo_key { self.redo(); }
             let keys = ctx.input(|i| {
                 let cmd = i.modifiers.command;
                 let del = i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace);
@@ -3998,6 +4215,7 @@ impl GrainApp {
         first_audio_lane: usize,
         zoom: f32,
     ) {
+        self.push_undo();
         let (_, _, refs) = self.timeline_snapshot();
         let first = d.starts.first().copied().unwrap_or(d.target_start);
         let delta = d.target_start - first;
@@ -4309,6 +4527,7 @@ impl GrainApp {
     }
 
     fn split_item_at(&mut self, uid: u64, t: f32) {
+        self.push_undo();
         if self.is_uid_locked(uid) { return; }
         let (_, _, refs) = self.timeline_snapshot();
         let r = match refs.get(&uid) { Some(r) => *r, None => return };
@@ -4383,6 +4602,7 @@ impl GrainApp {
     /// Delete selected items. `ripple` pulls later items on the same track left
     /// by the removed duration (Premiere's Ripple Delete).
     fn delete_selected(&mut self, ripple: bool) {
+        self.push_undo();
         let (_, _, refs) = self.timeline_snapshot();
         let rs = self.selected_refs(&refs);
         if rs.is_empty() { return; }
@@ -4439,6 +4659,7 @@ impl GrainApp {
     }
 
     fn duplicate_selected(&mut self) {
+        self.push_undo();
         let (_, _, refs) = self.timeline_snapshot();
         let rs = self.selected_refs(&refs);
         let mut new_sel = Vec::new();
@@ -4504,6 +4725,7 @@ impl GrainApp {
     }
 
     fn nudge_selected(&mut self, dt: f32) {
+        self.push_undo();
         let (_, items, refs) = self.timeline_snapshot();
         let rs = self.selected_refs(&refs);
         for r in rs {
@@ -4518,6 +4740,7 @@ impl GrainApp {
     }
 
     fn group_selected(&mut self) {
+        self.push_undo();
         let (_, _, refs) = self.timeline_snapshot();
         let mut idxs: Vec<usize> = self.timeline_ui.selection.iter()
             .filter(|u| !self.is_uid_locked(**u))
@@ -4543,6 +4766,7 @@ impl GrainApp {
     }
 
     fn ungroup_selected(&mut self) {
+        self.push_undo();
         let (_, _, refs) = self.timeline_snapshot();
         let target = self.timeline_ui.selection.iter()
             .filter(|u| !self.is_uid_locked(**u))
