@@ -4057,7 +4057,9 @@ impl GrainApp {
                                 _ => {
                                     if let Some((hi, mode)) = timeline::hit_item(&items, q, body.min, zoom, &lane_tops, &heights) {
                                         let it = &items[hi];
-                                        if !tracks[it.track].header.lock && tracks[it.track].header.visible {
+                                        // Only an explicit track lock blocks moving; visibility/mute/solo/target
+                                        // never restrict dragging, and V1 is not special-cased.
+                                        if !tracks[it.track].header.lock {
                                             if tool == TimelineTool::Razor {
                                                 let t = snap_time(time_at(q.x));
                                                 self.split_item_at(it.uid, t);
@@ -4142,8 +4144,13 @@ impl GrainApp {
                         }
                     }
                     if tool == TimelineTool::Hand && down && over_body {
+                        // Pan the timeline by cursor drag. Apply to current
+                        // scroll area and request a repaint so scrolling is
+                        // smooth for both timeline and clips; do not start a
+                        // clip drag on Hand.
                         let delta = ui.input(|i| i.pointer.delta());
                         ui.scroll_with_delta(vec2(-delta.x, -delta.y));
+                        ui.ctx().request_repaint();
                     }
 
                     if released {
@@ -4345,7 +4352,18 @@ impl GrainApp {
         }.unwrap_or(0);
         if self.is_uid_locked(uid) { return; }
         match r {
-            ItemRef::V1(_) => {} // handled by move_v1_items
+            // V1 is not locked to a no-op: a V1 clip can be moved freely by
+            // cursor (reorder on V1, move to any V2+ lane/new lane, or back).
+            // V1 itself stays contiguous; only explicit track lock blocks.
+            ItemRef::V1(i) => {
+                if kind != TrackKind::Video { return; }
+                let uid = match self.video.seq.get(i).map(|c| c.uid) { Some(u) => u, None => return };
+                if lane == 0 {
+                    self.move_v1_items(&[(uid, start.max(0.0))]);
+                } else {
+                    self.move_v1_items_to_extra(&[(uid, start.max(0.0))], lane.max(1));
+                }
+            }
             ItemRef::Video { track, index } => {
                 if kind != TrackKind::Video { return; }
                 if lane == 0 {
